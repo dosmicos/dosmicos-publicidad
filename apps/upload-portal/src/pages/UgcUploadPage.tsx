@@ -38,6 +38,8 @@ interface VideoQueueItem {
   progress: number;
   errorMessage?: string;
   mediaType: "video" | "photo";
+  /** El teléfono no dejó leer el archivo al elegirlo: no se puede reintentar, hay que volver a elegirlo. */
+  unreadable?: boolean;
 }
 
 // ============================================================
@@ -60,6 +62,57 @@ const ALLOWED_MEDIA_TYPES = [
 ];
 
 const MAX_FILE_SIZE = 1024 * 1024 * 1024; // 1GB
+
+// En Android, Chrome no lee el archivo al elegirlo sino al enviarlo. Si para
+// entonces la galería (o Google Fotos) ya no deja leerlo, el envío se aborta
+// dentro del teléfono antes de llegar a Supabase y tus solo dice
+// "failed to create upload ... [object ProgressEvent]". Por eso en Android
+// copiamos el archivo a memoria apenas se elige (hasta este tamaño, para no
+// tumbar la pestaña en teléfonos con poca memoria).
+const IS_ANDROID =
+  typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
+const ANDROID_SNAPSHOT_MAX_SIZE = 200 * 1024 * 1024; // 200MB
+
+const MSG_UNREADABLE =
+  "Tu teléfono no dejó leer este archivo. Quítalo y vuelve a elegirlo desde la Galería o desde Archivos (si está en Google Fotos, descárgalo primero al teléfono).";
+const MSG_CONNECTION =
+  "Se cortó la conexión mientras se subía. Revisa tu internet y toca «Reintentar».";
+
+async function snapshotFile(file: File): Promise<File> {
+  const buffer = await file.arrayBuffer();
+  return new File([buffer], file.name, {
+    type: file.type,
+    lastModified: file.lastModified,
+  });
+}
+
+async function isFileReadable(file: File): Promise<boolean> {
+  try {
+    await file.slice(0, Math.min(file.size, 64 * 1024)).arrayBuffer();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Pendiente, o con error que vale la pena reintentar. */
+function isUploadable(v: VideoQueueItem): boolean {
+  return v.status === "pending" || (v.status === "error" && !v.unreadable);
+}
+
+/** Convierte el error técnico de tus/Supabase en algo que la creadora entienda. */
+async function friendlyUploadError(err: unknown, file: File): Promise<string> {
+  const tusErr = err as { originalResponse?: unknown; message?: string } | null;
+  const hasResponse = !!tusErr && tusErr.originalResponse != null;
+  const message = tusErr?.message || "Error desconocido";
+
+  if (message.startsWith("tus:") && !hasResponse) {
+    // El servidor nunca contestó: o el teléfono no pudo leer el archivo,
+    // o se cayó la conexión.
+    return (await isFileReadable(file)) ? MSG_CONNECTION : MSG_UNREADABLE;
+  }
+  return message;
+}
 
 const PLATFORM_OPTIONS = [
   { value: "instagram_reel", label: "Instagram Reel" },
@@ -106,38 +159,52 @@ export default function UgcUploadPage({ token, validation }: Props) {
   const [isUploading, setIsUploading] = useState(false);
   const [completedVideos, setCompletedVideos] = useState<string[]>([]);
   const [isDragOver, setIsDragOver] = useState(false);
+  const [preparingCount, setPreparingCount] = useState(0);
 
   // File handling — multiple files
-  const addFiles = useCallback((files: FileList | File[]) => {
-    const newItems: VideoQueueItem[] = [];
-
-    Array.from(files).forEach((file) => {
+  const addFiles = useCallback(async (files: FileList | File[]) => {
+    const accepted = Array.from(files).filter((file) => {
       if (!ALLOWED_MEDIA_TYPES.includes(file.type)) {
         const ext = file.name.split(".").pop()?.toLowerCase();
         const allowedExts = ["mp4", "mov", "webm", "avi", "mkv", "3gp", "m4v", "jpg", "jpeg", "png", "webp", "heic", "heif"];
         if (!ext || !allowedExts.includes(ext)) {
-          return;
+          return false;
         }
       }
+      return file.size <= MAX_FILE_SIZE;
+    });
+    if (accepted.length === 0) return;
 
-      if (file.size > MAX_FILE_SIZE) {
-        return;
-      }
+    setPreparingCount((n) => n + accepted.length);
+    const newItems: VideoQueueItem[] = [];
 
-      newItems.push({
+    for (const original of accepted) {
+      const item: VideoQueueItem = {
         id: generateId(),
-        file,
+        file: original,
         platform: "instagram_reel",
         notes: "",
         status: "pending",
         progress: 0,
-        mediaType: getMediaType(file),
-      });
-    });
+        mediaType: getMediaType(original),
+      };
 
-    if (newItems.length > 0) {
-      setVideoQueue((prev) => [...prev, ...newItems]);
+      if (IS_ANDROID && original.size <= ANDROID_SNAPSHOT_MAX_SIZE) {
+        try {
+          item.file = await snapshotFile(original);
+        } catch (err) {
+          console.error("[ugc-upload] no se pudo leer el archivo al elegirlo", err);
+          item.status = "error";
+          item.errorMessage = MSG_UNREADABLE;
+          item.unreadable = true;
+        }
+      }
+
+      newItems.push(item);
+      setPreparingCount((n) => n - 1);
     }
+
+    setVideoQueue((prev) => [...prev, ...newItems]);
   }, []);
 
   const handleFileInputChange = useCallback(
@@ -191,7 +258,7 @@ export default function UgcUploadPage({ token, validation }: Props) {
   const handleUploadAll = async () => {
     if (!token || !validation?.creator) return;
 
-    const pendingVideos = videoQueue.filter((v) => v.status === "pending");
+    const pendingVideos = videoQueue.filter(isUploadable);
     if (pendingVideos.length === 0) return;
 
     setIsUploading(true);
@@ -302,7 +369,9 @@ export default function UgcUploadPage({ token, validation }: Props) {
           )
         );
         setCompletedVideos((prev) => [...prev, video.file.name]);
-      } catch (err: any) {
+      } catch (err: unknown) {
+        console.error("[ugc-upload] falló la subida", err);
+        const errorMessage = await friendlyUploadError(err, video.file);
         setVideoQueue((prev) =>
           prev.map((v) =>
             v.id === video.id
@@ -310,7 +379,8 @@ export default function UgcUploadPage({ token, validation }: Props) {
                   ...v,
                   status: "error" as const,
                   progress: 0,
-                  errorMessage: err.message,
+                  errorMessage,
+                  unreadable: errorMessage === MSG_UNREADABLE,
                 }
               : v
           )
@@ -322,7 +392,10 @@ export default function UgcUploadPage({ token, validation }: Props) {
   };
 
   // Computed
-  const pendingCount = videoQueue.filter((v) => v.status === "pending").length;
+  const pendingCount = videoQueue.filter(isUploadable).length;
+  const retryOnly =
+    pendingCount > 0 &&
+    videoQueue.filter(isUploadable).every((v) => v.status === "error");
   const successCount = videoQueue.filter((v) => v.status === "success").length;
   const totalInQueue = videoQueue.length;
   const totalSize = videoQueue
@@ -490,7 +563,7 @@ export default function UgcUploadPage({ token, validation }: Props) {
                       </p>
                     </div>
 
-                    {video.status === "pending" && (
+                    {(video.status === "pending" || video.status === "error") && (
                       <button
                         onClick={(e) => {
                           e.stopPropagation();
@@ -581,11 +654,18 @@ export default function UgcUploadPage({ token, validation }: Props) {
           </div>
         )}
 
+        {preparingCount > 0 && (
+          <p className="text-xs text-gray-500 text-center flex items-center justify-center gap-2">
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            Preparando {preparingCount} archivo{preparingCount > 1 ? "s" : ""}...
+          </p>
+        )}
+
         {/* Botón de subir todos */}
         {pendingCount > 0 && (
           <Button
             onClick={handleUploadAll}
-            disabled={isUploading || pendingCount === 0}
+            disabled={isUploading || pendingCount === 0 || preparingCount > 0}
             className="w-full gap-2 h-12 text-base bg-black hover:bg-gray-800 rounded-xl"
             size="lg"
           >
@@ -597,14 +677,17 @@ export default function UgcUploadPage({ token, validation }: Props) {
             ) : (
               <>
                 <Upload className="h-4 w-4" />
-                Subir {pendingCount} archivo{pendingCount > 1 ? "s" : ""}
+                {retryOnly ? "Reintentar" : "Subir"} {pendingCount} archivo{pendingCount > 1 ? "s" : ""}
               </>
             )}
           </Button>
         )}
 
         {/* Resumen de éxito */}
-        {successCount > 0 && pendingCount === 0 && !isUploading && (
+        {successCount > 0 &&
+          pendingCount === 0 &&
+          !isUploading &&
+          !videoQueue.some((v) => v.status === "error") && (
           <div className="bg-green-50 border border-green-200 rounded-xl p-4 text-center space-y-2">
             <CheckCircle2 className="h-8 w-8 text-green-500 mx-auto" />
             <p className="text-sm font-medium text-green-800">
